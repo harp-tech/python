@@ -15,4 +15,5 @@
 ::: harp.device.schema.DeviceModule
 ::: harp.device.schema.SchemaDeviceModule
 ::: harp.device.schema.RuntimeDeviceModule
+::: harp.device.schema.DEVICE_SCHEMA_FILENAME
 ::: harp.device.core

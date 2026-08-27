@@ -18,6 +18,9 @@ from ._emit import ConverterValue, _Emitter, parse_device_schema
 _DEFAULT_NAME = "Device"
 """Module name used when the schema carries no ``device`` header."""
 
+DEVICE_SCHEMA_FILENAME = "device.yml"
+"""Conventional name of the schema file, inside a device repository or a recording."""
+
 
 @runtime_checkable
 class DeviceModule(Protocol):
