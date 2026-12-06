@@ -1,16 +1,16 @@
 import asyncio
 
+import numpy as np
+
 from harp import serial
 from harp.device import core
+from harp.protocol import HarpMessage
 
 SERIAL_PORT = "/dev/ttyUSB0"  # or "COMx" in Windows, where "x" is the serial port number
 
 
-async def print_timestamps(device, seconds: float) -> None:
-    # Each stream receives every matching message, independently of other streams.
-    async with asyncio.timeout(seconds):
-        async for msg in device.events(core.TimestampSeconds):
-            print(f"[timestamp] {msg.timestamp:.6f}  {msg.payload}")
+def print_timestamp(msg: HarpMessage[np.uint32]) -> None:
+    print(f"[timestamp] {msg.timestamp:.6f}  {msg.payload}")
 
 
 async def main() -> None:
@@ -18,8 +18,16 @@ async def main() -> None:
         who_am_i = await device.read(core.WhoAmI)
         print(f"WhoAmI: {who_am_i.payload}")
 
-        # Start listening before enabling the heartbeat, so no event is missed.
-        listener = asyncio.create_task(print_timestamps(device, seconds=5.0))
+        # A plain handler, as on the synchronous device.
+        device.subscribe(core.TimestampSeconds, print_timestamp)
+
+        # An async handler, which may await requests to the device.
+        async def report_control(msg: HarpMessage) -> None:
+            control = await device.read(core.OperationControl)
+            print(f"[{msg.address}] operation control: {control.payload}")
+
+        device.subscribe_all(report_control)
+
         await device.write(
             core.OperationControl,
             core.OperationControlPayload(
@@ -31,10 +39,7 @@ async def main() -> None:
                 visual_indicators=core.EnableFlag.ENABLED,
             ),
         )
-        try:
-            await listener
-        except TimeoutError:
-            pass  # stopped listening after five seconds
+        await asyncio.sleep(5.0)  # listen for five seconds
 
 
 asyncio.run(main())

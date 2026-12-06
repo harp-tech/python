@@ -1,7 +1,7 @@
 """Transport-agnostic Harp device base class."""
 
 from collections.abc import Callable
-from typing import Any, ClassVar, Generic, Self, TypeVar, overload
+from typing import Any, ClassVar, Generic, Protocol, Self, TypeVar, overload
 
 import logging
 import queue
@@ -39,15 +39,20 @@ _Waiter = queue.SimpleQueue["HarpMessage | Exception"]
 """The received reply or failure that ends the wait of a blocked request."""
 
 
+class _SubscriptionOwner(Protocol):
+    def _remove_subscription(self, sub: "Subscription") -> None: ...
+
+
 class Subscription:
-    """Handle returned by :meth:`Device.subscribe`. Cancel with
-    :meth:`unsubscribe`, or use as a context manager to auto-cancel on exit."""
+    """Handle returned by :meth:`Device.subscribe` and
+    :meth:`AsyncDevice.subscribe <harp.device.client.AsyncDevice.subscribe>`. Cancel
+    with :meth:`unsubscribe`, or use as a context manager to auto-cancel on exit."""
 
     def __init__(
         self,
-        device: "Device",
+        device: "_SubscriptionOwner",
         address: int | None,
-        handler: Callable[[Any], None],
+        handler: Callable[[Any], Any],
         message_types: frozenset[MessageType],
     ) -> None:
         self._device = device

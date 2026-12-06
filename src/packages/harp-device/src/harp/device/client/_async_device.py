@@ -1,12 +1,12 @@
 """Transport-agnostic asynchronous Harp device."""
 
-from collections.abc import Generator
-from types import EllipsisType
+from collections import deque
+from collections.abc import Awaitable, Callable, Generator
 from typing import Any, ClassVar, Generic, Self, TypeVar, overload
 
 import asyncio
+import inspect
 import logging
-import weakref
 
 from harp.protocol import HarpMessage, MessageType
 from harp.protocol._register import RegisterBase
@@ -21,14 +21,21 @@ from ._common import (
     expected_who_am_i,
     normalize_message_types,
 )
+from ._device import Subscription
 from ._framer import HarpFramer
-from ._stream import MessageStream
 from ._transport import IAsyncTransport, TransportError
 
 M = TypeVar("M", bound="DeviceModuleLike | None")
 P = TypeVar("P")
 
 _logger = logging.getLogger(__name__)
+
+AsyncEventHandler = Callable[[HarpMessage[P]], Awaitable[None] | None]
+"""A callback, plain or ``async``, receiving a message typed by the payload of a
+specific register."""
+
+_CLOSE_TIMEOUT = 2.0
+"""Seconds :meth:`AsyncDevice.close` waits for handlers to finish the queued messages."""
 
 _IDLE_DELAY = 0.001
 """Seconds the reader waits before reading again after a transport returned no bytes."""
@@ -38,11 +45,11 @@ class AsyncDevice(Generic[M]):
     """Harp device protocol logic over an :class:`~harp.device.client.IAsyncTransport`,
     for use from :mod:`asyncio` without blocking the event loop.
 
-    The asynchronous counterpart of :class:`~harp.device.client.Device`: :meth:`read`
-    and :meth:`write` take a register class and are awaited, and messages the device
-    sends are consumed as streams with :meth:`events` and :meth:`messages`. Open it
-    with ``async with``, or by awaiting it (or :meth:`open`) and closing it with
-    :meth:`close`::
+    The asynchronous counterpart of :class:`~harp.device.client.Device`, with the same
+    methods: :meth:`read` and :meth:`write` take a register class and are awaited, and
+    :meth:`subscribe` and :meth:`subscribe_all` register handlers for the messages the
+    device sends. Open it with ``async with``, or by awaiting it (or :meth:`open`) and
+    closing it with :meth:`close`::
 
         async with AsyncDevice(transport, behavior) as dev:
             who_am_i = await dev.read(core.WhoAmI)
@@ -61,12 +68,14 @@ class AsyncDevice(Generic[M]):
     :func:`asyncio.timeout`.
 
     Cancelling a request after its frame was sent leaves the reply unclaimed: it is
-    not mistaken for the reply to a later request, and still reaches the streams that
-    observe its message type.
+    not mistaken for the reply to a later request, and still reaches the subscriptions
+    that observe its message type.
 
-    ``max_buffer_bytes`` is the default bound of every stream, as described on
-    :class:`~harp.device.client.MessageStream`; ``None`` (the default) buffers without
-    bound.
+    Messages wait in a queue until the handlers have been called with them. By default
+    the queue grows without bound. With ``max_buffer_bytes`` set, the oldest messages
+    are dropped once the queued frames exceed that many bytes (the newest message is
+    always kept), each drop is counted in :attr:`dropped_messages`, and a warning is
+    logged on the first drop.
     """
 
     REPLY_TIMEOUT: ClassVar[float] = 5.0  # seconds
@@ -105,7 +114,10 @@ class AsyncDevice(Generic[M]):
         self._device_module = device_module
         self.raise_on_error = raise_on_error
         self.max_buffer_bytes = max_buffer_bytes
-        """The default bound, in bytes, of the buffer of each new stream."""
+        """The largest size, in bytes, of the messages waiting for handlers, or ``None``
+        for no bound."""
+        self.dropped_messages = 0
+        """The number of messages dropped before reaching handlers, as the queue was full."""
         self._framer = HarpFramer()
         self._pending: dict[tuple[int, MessageType], list[asyncio.Future[HarpMessage]]] = {}
         # A frame is one transport write, and writes from concurrent requests must not
@@ -114,8 +126,16 @@ class AsyncDevice(Generic[M]):
         self._fault: Exception | None = None
         self._is_open = False
         self._reader: asyncio.Task[None] | None = None
-        # Weak, so a stream nobody references any more stops receiving messages.
-        self._streams: weakref.WeakSet[MessageStream[Any]] = weakref.WeakSet()
+
+        # Event subscriptions, delivered by a task of their own (see _event_loop).
+        self._subscriptions: dict[int, list[Subscription]] = {}
+        self._registers: dict[int, type[RegisterBase[Any]]] = {}
+        self._catch_all: list[Subscription] = []
+        self._events: deque[tuple[HarpMessage, int]] = deque()
+        self._events_size = 0
+        self._events_ready = asyncio.Event()
+        self._closing = False
+        self._event_task: asyncio.Task[None] | None = None
 
     @property
     def module(self) -> M:
@@ -139,6 +159,12 @@ class AsyncDevice(Generic[M]):
         self._fault = None
         self._framer = HarpFramer()
         self._is_open = True
+        self._closing = False
+        self._events.clear()
+        self._events_size = 0
+        self._event_task = asyncio.create_task(
+            self._event_loop(), name=f"{type(self).__name__}-events"
+        )
         self._reader = asyncio.create_task(self._read_loop(), name=f"{type(self).__name__}-reader")
         try:
             await self._validate_whoami()
@@ -154,8 +180,8 @@ class AsyncDevice(Generic[M]):
         check_who_am_i(self._device_module, actual)  # type: ignore[arg-type]
 
     async def close(self) -> None:
-        """Stop reading, fail pending requests, end every stream and close the
-        transport. Idempotent."""
+        """Stop reading, fail pending requests, let handlers finish the queued messages,
+        close the transport and remove every subscription. Idempotent."""
         if not self._is_open:
             return
         self._is_open = False
@@ -166,8 +192,20 @@ class AsyncDevice(Generic[M]):
                 await reader
             except asyncio.CancelledError:
                 pass
-        self._fail(TransportError("The device was closed."), log=False)
+        self._fail(TransportError("The device was closed."))
+        events, self._event_task = self._event_task, None
+        self._closing = True
+        self._events_ready.set()
+        # A handler may close the device, and must not wait for its own task.
+        if events is not None and events is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(events, _CLOSE_TIMEOUT)
+            except TimeoutError:
+                _logger.warning("Event handlers did not finish within %ss", _CLOSE_TIMEOUT)
         await self._transport.close()
+        self._subscriptions.clear()
+        self._registers.clear()
+        self._catch_all.clear()
 
     def __await__(self) -> Generator[Any, None, Self]:
         return self.open().__await__()
@@ -211,86 +249,125 @@ class AsyncDevice(Generic[M]):
         return msg.decode(register)
 
     # ------------------------------------------------------------------
-    # Streams
+    # Events
     # ------------------------------------------------------------------
 
-    def events(
+    def subscribe(
         self,
         register: type[RegisterBase[P]],
+        handler: AsyncEventHandler[P],
         *,
         message_types: MessageTypeFilter = MessageType.Event,
-        max_buffer_bytes: int | None | EllipsisType = ...,
-    ) -> MessageStream[HarpMessage[P]]:
-        """A stream of the messages the device sends for ``register``, each typed by
-        its payload.
+    ) -> Subscription:
+        """Call ``handler`` with a :class:`~harp.protocol.HarpMessage` typed by the
+        payload of ``register``, each time the device emits a message for it.
 
-        By default only unsolicited ``Event`` messages are delivered. Pass
-        ``message_types`` to also observe ``Read``/``Write`` replies. A message that
-        fails to decode is logged and skipped.
+        As for :meth:`Device.subscribe <harp.device.client.Device.subscribe>`, only
+        unsolicited ``Event`` messages are delivered by default; pass ``message_types``
+        to also observe ``Read``/``Write`` replies.
 
-        The stream receives messages from the moment it is created.
-        ``max_buffer_bytes`` overrides the default bound of the device for this
-        stream. See :class:`~harp.device.client.MessageStream`.
+        ``handler`` is a plain function or an ``async`` one, which is awaited. Handlers
+        run on a single task, shared by *all* subscribers and separate from the one
+        reading the device, so an ``async`` handler may await :meth:`read`/:meth:`write`.
+        As on the synchronous device, handlers are invoked **sequentially, in
+        subscription order, one message at a time**, so a slow handler delays every
+        other subscriber. Unlike there, a plain handler that blocks also blocks the
+        event loop, and with it every request: keep handlers quick, and run blocking
+        work with :func:`asyncio.to_thread`.
+
+        Returns a :class:`~harp.device.client.Subscription`; call
+        :meth:`~harp.device.client.Subscription.unsubscribe` to stop.
         """
-        return self._add_stream(register, message_types, max_buffer_bytes)
+        sub = Subscription(self, register.address, handler, normalize_message_types(message_types))
+        self._subscriptions.setdefault(register.address, []).append(sub)
+        self._registers[register.address] = register
+        return sub
 
-    def messages(
+    def subscribe_all(
         self,
+        handler: Callable[[HarpMessage], Awaitable[None] | None],
         *,
         message_types: MessageTypeFilter = MessageType.Event,
-        max_buffer_bytes: int | None | EllipsisType = ...,
-    ) -> MessageStream[HarpMessage]:
-        """A stream of the raw messages the device sends for every register, whose
-        type is in ``message_types`` (default: ``Event`` only). See :meth:`events`."""
-        return self._add_stream(None, message_types, max_buffer_bytes)
+    ) -> Subscription:
+        """Call ``handler`` with the raw :class:`~harp.protocol.HarpMessage` for every
+        message, regardless of address, whose type is in ``message_types`` (default:
+        ``Event`` only). See :meth:`subscribe` for scheduling and cancellation."""
+        sub = Subscription(self, None, handler, normalize_message_types(message_types))
+        self._catch_all.append(sub)
+        return sub
 
-    def _add_stream(
-        self,
-        register: type[RegisterBase[Any]] | None,
-        message_types: MessageTypeFilter,
-        max_buffer_bytes: int | None | EllipsisType,
-    ) -> MessageStream[Any]:
-        if isinstance(max_buffer_bytes, EllipsisType):
-            max_buffer_bytes = self.max_buffer_bytes
-        stream: MessageStream[Any] = MessageStream(
-            self._remove_stream, register, normalize_message_types(message_types), max_buffer_bytes
-        )
-        if self._fault is None:
-            self._streams.add(stream)  # also before open, to catch the first messages
-        elif self._is_open:
-            stream._end(self._fault)  # the transport failed
-        else:
-            stream._end()  # the device was closed
-        return stream
+    def _remove_subscription(self, sub: Subscription) -> None:
+        if sub._address is None:
+            if sub in self._catch_all:
+                self._catch_all.remove(sub)
+            return
+        subs = self._subscriptions.get(sub._address)
+        if subs is not None:
+            if sub in subs:
+                subs.remove(sub)
+            if not subs:
+                del self._subscriptions[sub._address]
+                self._registers.pop(sub._address, None)
 
-    def _remove_stream(self, stream: MessageStream[Any]) -> None:
-        self._streams.discard(stream)
-
-    def _publish(self, msg: HarpMessage) -> None:
-        """Push ``msg`` to every matching stream, decoding it once per register."""
+    def _enqueue(self, msg: HarpMessage) -> None:
+        """Queue ``msg`` for the handlers, dropping the oldest past the bound. Never blocks."""
         size = len(msg.bytes)
-        decoded: dict[Any, HarpMessage | None] = {}
-        for stream in list(self._streams):
-            if msg.message_type not in stream._message_types:
-                continue
-            register = stream._register
-            if register is None:
-                stream._push(msg, size)
-                continue
-            if register.address != msg.address:
-                continue
-            decoder = register
-            if decoder not in decoded:
-                try:
-                    decoded[decoder] = msg.decode(decoder)
-                except Exception:
-                    _logger.exception(
-                        "Failed to parse %r for address 0x%02x", msg.message_type, msg.address
+        self._events.append((msg, size))
+        self._events_size += size
+        cap = self.max_buffer_bytes
+        if cap is not None:
+            while self._events_size > cap and len(self._events) > 1:
+                _, dropped = self._events.popleft()
+                self._events_size -= dropped
+                if self.dropped_messages == 0:
+                    _logger.warning(
+                        "More than %d bytes of messages waited for handlers, so the oldest "
+                        "were dropped; keep handlers quick or raise max_buffer_bytes.",
+                        cap,
                     )
-                    decoded[decoder] = None
-            typed = decoded[decoder]
-            if typed is not None:
-                stream._push(typed, size)
+                self.dropped_messages += 1
+        self._events_ready.set()
+
+    async def _event_loop(self) -> None:
+        while True:
+            while not self._events:
+                if self._closing:
+                    return
+                self._events_ready.clear()
+                await self._events_ready.wait()
+            msg, size = self._events.popleft()
+            self._events_size -= size
+            await self._deliver_event(msg)
+
+    async def _deliver_event(self, msg: HarpMessage) -> None:
+        subs = list(self._subscriptions.get(msg.address, ()))
+        register = self._registers.get(msg.address)
+        catch_all = list(self._catch_all)
+
+        matching = [s for s in subs if msg.message_type in s._message_types]
+        if matching and register is not None:
+            try:
+                typed = msg.decode(register)
+            except Exception:
+                _logger.exception(
+                    "Failed to parse %r for address 0x%02x", msg.message_type, msg.address
+                )
+            else:
+                for sub in matching:
+                    await self._safe_call(sub._handler, typed)
+
+        for sub in catch_all:
+            if msg.message_type in sub._message_types:
+                await self._safe_call(sub._handler, msg)
+
+    @staticmethod
+    async def _safe_call(handler: Callable[[Any], Any], arg: Any) -> None:
+        try:
+            result = handler(arg)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            _logger.exception("Event handler %r raised", handler)
 
     # ------------------------------------------------------------------
     # Internals
@@ -313,20 +390,15 @@ class AsyncDevice(Generic[M]):
             for msg in self._framer.frames():
                 self._dispatch(msg)
 
-    def _fail(self, exc: Exception, *, log: bool = True) -> None:
-        """Report ``exc`` to every pending request and stream, and record it so a later
-        request reports it at once instead of waiting for a reply that cannot arrive."""
+    def _fail(self, exc: Exception) -> None:
+        """Report ``exc`` to every pending request, and record it so a later request
+        reports it at once instead of waiting for a reply that cannot arrive."""
         self._fault = exc
         pending = [fut for futures in self._pending.values() for fut in futures]
         self._pending.clear()
         for fut in pending:
             if not fut.done():
                 fut.set_exception(exc)
-        streams = list(self._streams)
-        self._streams = weakref.WeakSet()
-        # A closed device ends streams cleanly; a failed transport ends them with the error.
-        for stream in streams:
-            stream._end(exc if log else None)
 
     def _dispatch(self, msg: HarpMessage) -> None:
         # Events are unsolicited and never correlate to requests.
@@ -334,7 +406,7 @@ class AsyncDevice(Generic[M]):
             for fut in self._pending.get((msg.address, msg.message_type), ()):
                 if not fut.done():
                     fut.set_result(msg)
-        self._publish(msg)
+        self._enqueue(msg)
 
     async def _request(self, address: int, message_type: MessageType, frame: bytes) -> HarpMessage:
         if self._fault is not None:
