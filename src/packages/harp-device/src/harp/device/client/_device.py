@@ -1,6 +1,6 @@
 """Transport-agnostic Harp device base class."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import Any, ClassVar, Generic, Self, TypeVar, overload
 
 import logging
@@ -11,6 +11,13 @@ from harp.protocol import HarpMessage, MessageType
 from harp.protocol._register import RegisterBase
 
 from harp.device.schema import DeviceModuleLike
+from ._common import (
+    DeviceError,
+    MessageTypeFilter,
+    check_who_am_i,
+    expected_who_am_i,
+    normalize_message_types,
+)
 from ._framer import HarpFramer
 from ._transport import ITransport, TransportError
 from harp.device.core import (
@@ -25,37 +32,11 @@ _logger = logging.getLogger(__name__)
 EventHandler = Callable[[HarpMessage[P]], None]
 """A callback receiving a message typed by the payload of a specific register."""
 
-MessageTypeFilter = MessageType | Iterable[MessageType]
-"""Message types a subscription reacts to, as a single type or an iterable."""
-
 _DEFAULT_MESSAGE_TYPES: frozenset[MessageType] = frozenset({MessageType.Event})
 """Default filter for :meth:`Device.subscribe`: unsolicited events only."""
 
 _Waiter = queue.SimpleQueue["HarpMessage | Exception"]
 """The received reply or failure that ends the wait of a blocked request."""
-
-
-def _normalize_message_types(message_types: MessageTypeFilter) -> frozenset[MessageType]:
-    if isinstance(message_types, MessageType):
-        return frozenset({message_types})
-    return frozenset(message_types)
-
-
-class DeviceError(Exception):
-    """Raised when the device replies to a request with the error flag set.
-
-    The reply is kept as :attr:`reply`, so the frame sent by the device stays available
-    for inspection. Construct the device with ``raise_on_error=False`` to receive such
-    a reply as an ordinary return value instead.
-    """
-
-    def __init__(self, reply: HarpMessage) -> None:
-        super().__init__(
-            f"Device returned error for register address {reply.address} "
-            f"(0x{reply.address:02x}). Payload: {reply.payload_bytes.hex()}"
-        )
-        self.reply = reply
-        """The error reply, as received."""
 
 
 class Subscription:
@@ -185,18 +166,10 @@ class Device(Generic[M]):
 
     def _validate_whoami(self) -> None:
         """Check the reported ``WhoAmI`` against the module (skipped if no module or ``WHO_AM_I == 0x0``)."""
-        module = self._device_module
-        if module is None:
-            return
-        expected = module.WHO_AM_I
-        if expected == 0x0:
+        if expected_who_am_i(self._device_module) is None:
             return
         actual = int(self.read(WhoAmI).payload)
-        if actual != expected:
-            raise RuntimeError(
-                f"WhoAmI mismatch: {module.DEVICE_NAME} expects 0x{expected:04x} "
-                f"but the device reported 0x{actual:04x}."
-            )
+        check_who_am_i(self._device_module, actual)  # type: ignore[arg-type]
 
     def close(self) -> None:
         self._running = False
@@ -282,7 +255,7 @@ class Device(Generic[M]):
         Returns a :class:`Subscription`; call :meth:`Subscription.unsubscribe` to
         stop.
         """
-        sub = Subscription(self, register.address, handler, _normalize_message_types(message_types))
+        sub = Subscription(self, register.address, handler, normalize_message_types(message_types))
         with self._sub_lock:
             self._subscriptions.setdefault(register.address, []).append(sub)
             self._registers[register.address] = register
@@ -298,7 +271,7 @@ class Device(Generic[M]):
         regardless of address, whose type is in ``message_types`` (default:
         ``Event`` only). Pass more types for a full-traffic firehose, e.g. a
         logger. See :meth:`subscribe` for threading and cancellation semantics."""
-        sub = Subscription(self, None, handler, _normalize_message_types(message_types))
+        sub = Subscription(self, None, handler, normalize_message_types(message_types))
         with self._sub_lock:
             self._catch_all.append(sub)
         return sub
