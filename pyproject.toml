@@ -88,6 +88,7 @@ dev = [
     "harp-data",
     "harp-benchmarks",
     "typing-extensions>=4.15.0",
+    "pytest-asyncio>=1.5.0",
 ]
 
 [tool.codespell]
@@ -100,6 +101,8 @@ convention = "numpy"
 [tool.pytest.ini_options]
 pythonpath = ["."]
 addopts = ["--import-mode=importlib", ]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 python_files = [
     "tests.py",
     "test_*.py"
