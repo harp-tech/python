@@ -6,8 +6,11 @@
 ::: harp.device.client.DeviceError
 ::: harp.device.client.Subscription
 ::: harp.device.client.EventHandler
+::: harp.device.client.AsyncDevice
+::: harp.device.client.MessageStream
 ::: harp.device.client.HarpFramer
 ::: harp.device.client.ITransport
+::: harp.device.client.IAsyncTransport
 ::: harp.device.client.TransportError
 ::: harp.device.schema.create_device_module
 ::: harp.device.schema.parse_device_schema
