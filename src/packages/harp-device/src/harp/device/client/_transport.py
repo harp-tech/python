@@ -23,3 +23,26 @@ class ITransport(Protocol):
         ...
 
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class IAsyncTransport(Protocol):
+    """Byte channel an :class:`~harp.device.client.AsyncDevice` drives, without blocking
+    the event loop.
+
+    Owns no protocol logic. Failures are reported as :class:`TransportError`.
+    """
+
+    async def open(self) -> None: ...
+
+    async def write(self, data: bytes) -> None: ...
+
+    async def read(self) -> bytes:
+        """Wait for and return the next available bytes.
+
+        May return ``b''`` when idle. Must return or raise promptly once :meth:`close`
+        is called.
+        """
+        ...
+
+    async def close(self) -> None: ...
