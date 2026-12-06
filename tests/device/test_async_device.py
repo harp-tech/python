@@ -1,5 +1,4 @@
 import asyncio
-import gc
 import logging
 import types
 from collections.abc import Callable, Iterable
@@ -15,7 +14,6 @@ from harp.device.client import (
     Device,
     DeviceError,
     IAsyncTransport,
-    MessageStream,
     TransportError,
 )
 from harp.protocol import (
@@ -92,9 +90,37 @@ def _reply_who_am_i(value: int) -> Callable[[bytes], Iterable[bytes]]:
     return lambda _: (_who_am_i(value),)
 
 
-async def _next(stream: MessageStream) -> HarpMessage:
-    async with asyncio.timeout(_WAIT):
-        return await anext(stream)
+class _Collector:
+    """A handler recording the payloads it receives, which a test can wait for."""
+
+    def __init__(self, *, use_async: bool = False) -> None:
+        self.received: list[HarpMessage] = []
+        self._arrived = asyncio.Event()
+        self.use_async = use_async
+
+    def __call__(self, msg: HarpMessage) -> object:
+        if self.use_async:
+            return self._record_later(msg)
+        self._record(msg)
+        return None
+
+    async def _record_later(self, msg: HarpMessage) -> None:
+        await asyncio.sleep(0)
+        self._record(msg)
+
+    def _record(self, msg: HarpMessage) -> None:
+        self.received.append(msg)
+        self._arrived.set()
+
+    @property
+    def payloads(self) -> list[int]:
+        return [int(m.payload) for m in self.received]
+
+    async def wait_for(self, count: int) -> None:
+        async with asyncio.timeout(_WAIT):
+            while len(self.received) < count:
+                self._arrived.clear()
+                await self._arrived.wait()
 
 
 async def _settle() -> None:
@@ -306,10 +332,11 @@ async def test_concurrent_requests_do_not_interleave_writes():
 
 async def test_cancelled_request_leaves_late_reply_unclaimed():
     # The late reply to a cancelled read must not answer the next read, and still
-    # reaches streams observing read replies.
+    # reaches subscriptions observing read replies.
     transport = _ScriptedTransport()
     async with _ShortTimeoutDevice(transport) as device:
-        replies = device.events(core.WhoAmI, message_types=MessageType.Read)
+        replies = _Collector()
+        device.subscribe(core.WhoAmI, replies, message_types=MessageType.Read)
         request = asyncio.create_task(device.read(core.WhoAmI))
         await _settle()
         request.cancel()
@@ -321,9 +348,8 @@ async def test_cancelled_request_leaves_late_reply_unclaimed():
         await _settle()
         transport.on_write = _reply_who_am_i(9)
         assert int((await device.read(core.WhoAmI)).payload) == 9
-
-        assert int((await _next(replies)).payload) == 7
-        assert int((await _next(replies)).payload) == 9
+        await replies.wait_for(2)
+    assert replies.payloads == [7, 9]
 
 
 # --------------------------------------------------------------------------
@@ -349,18 +375,17 @@ async def test_read_after_transport_failure_raises_at_once():
     assert transport.writes == []
 
 
-async def test_transport_failure_ends_streams_with_error_after_draining():
+async def test_events_still_delivered_after_transport_failure():
+    # As on the synchronous device, a failure stops reading but not the handlers, so
+    # messages read before it still reach them.
     transport = _ScriptedTransport()
     async with _ShortTimeoutDevice(transport) as device:
-        stream = device.events(core.WhoAmI)
+        events = _Collector()
+        device.subscribe(core.WhoAmI, events)
         transport.inject(_who_am_i(3, MessageType.Event))
         transport.fail()
-        assert int((await _next(stream)).payload) == 3
-        with pytest.raises(TransportError):
-            await _next(stream)
-        late = device.events(core.WhoAmI)
-        with pytest.raises(TransportError):
-            await _next(late)
+        await events.wait_for(1)
+    assert events.payloads == [3]
 
 
 async def test_unexpected_transport_exception_is_reported_as_transport_error():
@@ -375,135 +400,188 @@ async def test_unexpected_transport_exception_is_reported_as_transport_error():
 
 
 # --------------------------------------------------------------------------
-# Streams
+# Events
 # --------------------------------------------------------------------------
 
 
-async def test_events_are_typed():
+@pytest.mark.parametrize("use_async", [False, True], ids=["plain", "async"])
+async def test_subscribe_delivers_typed_events(use_async: bool):
     transport = _ScriptedTransport()
     async with _ShortTimeoutDevice(transport) as device:
-        stream = device.events(core.WhoAmI)
+        events = _Collector(use_async=use_async)
+        device.subscribe(core.WhoAmI, events)
         transport.inject(_who_am_i(3, MessageType.Event))
-        msg = await _next(stream)
-    assert int(msg.payload) == 3
-    assert msg.message_type is MessageType.Event
+        await events.wait_for(1)
+    assert events.payloads == [3]
+    assert events.received[0].message_type is MessageType.Event
 
 
-async def test_events_filter_register_and_message_type():
+async def test_subscribe_filters_register_and_message_type():
     transport = _ScriptedTransport()
     async with _ShortTimeoutDevice(transport) as device:
-        stream = device.events(core.WhoAmI)
+        events = _Collector()
+        device.subscribe(core.WhoAmI, events)
         transport.inject(
             core.TimestampSeconds.format(np.uint32(1), message_type=MessageType.Event),
             _who_am_i(1),  # a read reply, filtered out by default
             _who_am_i(2, MessageType.Event),
         )
-        assert int((await _next(stream)).payload) == 2
+        await events.wait_for(1)
+        await _settle()
+    assert events.payloads == [2]
 
 
-async def test_events_with_message_types_include_replies():
+async def test_subscribe_with_message_types_includes_replies():
     transport = _ScriptedTransport()
     transport.on_write = _reply_who_am_i(4)
     async with _ShortTimeoutDevice(transport) as device:
-        stream = device.events(core.WhoAmI, message_types=(MessageType.Event, MessageType.Read))
+        events = _Collector()
+        device.subscribe(core.WhoAmI, events, message_types=(MessageType.Event, MessageType.Read))
         await device.read(core.WhoAmI)
-        assert int((await _next(stream)).payload) == 4
+        await events.wait_for(1)
+    assert events.payloads == [4]
 
 
-async def test_subscribers_are_independent():
+async def test_handlers_run_in_subscription_order():
     transport = _ScriptedTransport()
+    order: list[str] = []
     async with _ShortTimeoutDevice(transport) as device:
-        first = device.events(core.WhoAmI)
-        second = device.events(core.WhoAmI)
+        done = _Collector()
+        device.subscribe(core.WhoAmI, lambda _: order.append("first"))
+
+        async def second(_: HarpMessage) -> None:
+            await asyncio.sleep(0.01)
+            order.append("second")
+
+        device.subscribe(core.WhoAmI, second)
+        device.subscribe_all(lambda _: order.append("all"))
+        device.subscribe(core.WhoAmI, done)
         transport.inject(_who_am_i(1, MessageType.Event), _who_am_i(2, MessageType.Event))
-        assert [int((await _next(first)).payload) for _ in range(2)] == [1, 2]
-        assert [int((await _next(second)).payload) for _ in range(2)] == [1, 2]
+        await done.wait_for(2)
+        await _settle()
+    assert order == ["first", "second", "all"] * 2
 
 
-async def test_messages_stream_is_raw_and_covers_every_register():
+async def test_subscribe_all_is_raw_and_covers_every_register():
     transport = _ScriptedTransport()
     async with _ShortTimeoutDevice(transport) as device:
-        stream = device.messages()
+        events = _Collector()
+        device.subscribe_all(events)
         transport.inject(
             _who_am_i(1, MessageType.Event),
             core.TimestampSeconds.format(np.uint32(5), message_type=MessageType.Event),
         )
-        addresses = [(await _next(stream)).address for _ in range(2)]
-    assert addresses == [core.WhoAmI.address, core.TimestampSeconds.address]
+        await events.wait_for(2)
+    assert [m.address for m in events.received] == [
+        core.WhoAmI.address,
+        core.TimestampSeconds.address,
+    ]
 
 
-async def test_stream_created_before_open_receives_first_messages():
-    transport = _ScriptedTransport()
-    device = _ShortTimeoutDevice(transport)
-    stream = device.events(core.WhoAmI)
-    transport.inject(_who_am_i(1, MessageType.Event))
-    async with device:
-        assert int((await _next(stream)).payload) == 1
-
-
-async def test_no_message_missed_between_creation_and_first_wait():
+async def test_unsubscribe_stops_delivery():
     transport = _ScriptedTransport()
     async with _ShortTimeoutDevice(transport) as device:
-        stream = device.events(core.WhoAmI)
-        transport.inject(_who_am_i(1, MessageType.Event))
-        await _settle()  # delivered before anyone waits
-        assert int((await _next(stream)).payload) == 1
+        events, sentinel = _Collector(), _Collector()
+        with device.subscribe(core.WhoAmI, events):
+            transport.inject(_who_am_i(1, MessageType.Event))
+            await events.wait_for(1)
+        device.subscribe_all(sentinel)
+        transport.inject(_who_am_i(2, MessageType.Event))
+        await sentinel.wait_for(1)
+    assert events.payloads == [1]
+    assert device._subscriptions == {}
 
 
-async def test_async_for_ends_when_device_closes():
+async def test_async_handler_can_call_into_the_device():
+    # Handlers run on their own task, so awaiting a request from one does not
+    # deadlock against the reader that must deliver its reply.
     transport = _ScriptedTransport()
-    device = await _ShortTimeoutDevice(transport)
-    received: list[int] = []
-    stream = device.events(core.WhoAmI)
-
-    async def consume() -> None:
-        async for msg in stream:
-            received.append(int(msg.payload))
-
-    consumer = asyncio.create_task(consume())
-    transport.inject(_who_am_i(1, MessageType.Event))
-    await _settle()
-    await device.close()
-    async with asyncio.timeout(_WAIT):
-        await consumer
-    assert received == [1]
-
-
-async def test_stream_after_close_is_empty():
-    device = await _ShortTimeoutDevice(_ScriptedTransport())
-    await device.close()
-    with pytest.raises(StopAsyncIteration):
-        await _next(device.events(core.WhoAmI))
-
-
-async def test_aclose_unsubscribes():
-    transport = _ScriptedTransport()
+    transport.on_write = _reply_who_am_i(9)
+    replies: list[int] = []
     async with _ShortTimeoutDevice(transport) as device:
-        async with device.events(core.WhoAmI) as stream:
-            assert stream in device._streams
-        assert stream.closed
-        assert stream not in device._streams
+        done = asyncio.Event()
+
+        async def handler(_: HarpMessage) -> None:
+            replies.append(int((await device.read(core.WhoAmI)).payload))
+            done.set()
+
+        device.subscribe(core.TimestampSeconds, handler)
+        transport.inject(core.TimestampSeconds.format(np.uint32(1), message_type=MessageType.Event))
+        async with asyncio.timeout(_WAIT):
+            await done.wait()
+    assert replies == [9]
 
 
-async def test_break_from_async_for_unsubscribes():
+async def test_handler_exception_is_logged_and_delivery_continues(
+    caplog: pytest.LogCaptureFixture,
+):
     transport = _ScriptedTransport()
+
+    async def broken(_: HarpMessage) -> None:
+        raise ValueError("boom")
+
     async with _ShortTimeoutDevice(transport) as device:
-        transport.inject(_who_am_i(1, MessageType.Event))
-        async for _ in device.events(core.WhoAmI):
-            break
-        gc.collect()
-        assert len(device._streams) == 0
+        events = _Collector()
+        device.subscribe(core.WhoAmI, broken)
+        device.subscribe(core.WhoAmI, events)
+        with caplog.at_level(logging.ERROR):
+            transport.inject(_who_am_i(1, MessageType.Event), _who_am_i(2, MessageType.Event))
+            await events.wait_for(2)
+    assert "raised" in caplog.text
 
 
 async def test_decode_failure_is_logged_and_skipped(caplog: pytest.LogCaptureFixture):
     transport = _ScriptedTransport()
     async with _ShortTimeoutDevice(transport) as device:
-        stream = device.events(core.WhoAmI)
+        events = _Collector()
+        device.subscribe(core.WhoAmI, events)
         wrong_type = make_frame_from_raw(MessageType.Event, core.WhoAmI.address, 255, 0x01, b"\x01")
         with caplog.at_level(logging.ERROR):
             transport.inject(wrong_type, _who_am_i(2, MessageType.Event))
-            assert int((await _next(stream)).payload) == 2
+            await events.wait_for(1)
+    assert events.payloads == [2]
     assert "Failed to parse" in caplog.text
+
+
+async def test_subscription_made_before_open_receives_first_messages():
+    transport = _ScriptedTransport()
+    device = _ShortTimeoutDevice(transport)
+    events = _Collector()
+    device.subscribe(core.WhoAmI, events)
+    transport.inject(_who_am_i(1, MessageType.Event))
+    async with device:
+        await events.wait_for(1)
+
+
+async def test_close_lets_handlers_finish_queued_messages_and_clears_subscriptions():
+    transport = _ScriptedTransport()
+    device = await _ShortTimeoutDevice(transport)
+    events = _Collector(use_async=True)
+    device.subscribe(core.WhoAmI, events)
+    device.subscribe_all(lambda _: None)
+    transport.inject(*(_who_am_i(i, MessageType.Event) for i in range(3)))
+    await asyncio.sleep(0)  # let the reader queue them
+    await _settle()
+    await device.close()
+    assert events.payloads == [0, 1, 2]
+    assert device._subscriptions == {} and device._catch_all == []
+
+
+async def test_handler_can_close_the_device():
+    transport = _ScriptedTransport()
+    device = await _ShortTimeoutDevice(transport)
+    closed = asyncio.Event()
+
+    async def close_on_event(_: HarpMessage) -> None:
+        await device.close()
+        closed.set()
+
+    device.subscribe(core.WhoAmI, close_on_event)
+    transport.inject(_who_am_i(1, MessageType.Event))
+    async with asyncio.timeout(_WAIT):
+        await closed.wait()
+    assert not device.is_open
+    assert transport.closed == 1
 
 
 # --------------------------------------------------------------------------
@@ -515,50 +593,62 @@ def _events(count: int) -> list[bytes]:
     return [_who_am_i(i, MessageType.Event) for i in range(count)]
 
 
-async def test_buffer_is_unbounded_by_default():
+async def _blocked_handler(device: AsyncDevice) -> tuple[_Collector, asyncio.Event]:
+    """Subscribe a handler that holds the first message until released."""
+    events = _Collector()
+    release = asyncio.Event()
+
+    async def handler(msg: HarpMessage) -> None:
+        if not events.received:
+            await release.wait()
+        events(msg)
+
+    device.subscribe(core.WhoAmI, handler)
+    return events, release
+
+
+async def test_queue_is_unbounded_by_default():
     transport = _ScriptedTransport()
     async with _ShortTimeoutDevice(transport) as device:
-        stream = device.events(core.WhoAmI)
+        events, release = await _blocked_handler(device)
         transport.inject(*_events(1000))
         await _settle()
-        received = [int((await _next(stream)).payload) for _ in range(1000)]
-    assert received == list(range(1000))
-    assert stream.dropped == 0
+        release.set()
+        await events.wait_for(1000)
+    assert events.payloads == list(range(1000))
+    assert device.dropped_messages == 0
 
 
-async def test_buffer_cap_drops_oldest(caplog: pytest.LogCaptureFixture):
+async def test_queue_cap_drops_oldest(caplog: pytest.LogCaptureFixture):
     frame_size = len(_who_am_i(0))
     transport = _ScriptedTransport()
     async with AsyncDevice(transport, max_buffer_bytes=3 * frame_size) as device:
-        stream = device.events(core.WhoAmI)
+        events, release = await _blocked_handler(device)
         with caplog.at_level(logging.WARNING):
-            transport.inject(*_events(10))
+            transport.inject(_who_am_i(0, MessageType.Event))
+            await _settle()  # the handler now holds message 0
+            transport.inject(*_events(10)[1:])
             await _settle()
-        assert stream.dropped == 7
-        assert [int((await _next(stream)).payload) for _ in range(3)] == [7, 8, 9]
-    assert caplog.text.count("dropped its oldest") == 1
-
-
-async def test_buffer_cap_override_per_stream():
-    frame_size = len(_who_am_i(0))
-    transport = _ScriptedTransport()
-    async with AsyncDevice(transport, max_buffer_bytes=frame_size) as device:
-        capped = device.events(core.WhoAmI)
-        unbounded = device.events(core.WhoAmI, max_buffer_bytes=None)
-        wider = device.messages(max_buffer_bytes=2 * frame_size)
-        transport.inject(*_events(5))
+        release.set()
+        await events.wait_for(4)
         await _settle()
-    assert (capped.dropped, unbounded.dropped, wider.dropped) == (4, 0, 3)
+    assert events.payloads == [0, 7, 8, 9]
+    assert device.dropped_messages == 6
+    assert caplog.text.count("oldest were dropped") == 1
 
 
 async def test_newest_message_is_kept_even_when_larger_than_cap():
     transport = _ScriptedTransport()
     async with AsyncDevice(transport, max_buffer_bytes=1) as device:
-        stream = device.events(core.WhoAmI)
-        transport.inject(*_events(2))
+        events, release = await _blocked_handler(device)
+        transport.inject(_who_am_i(0, MessageType.Event))
         await _settle()
-        assert int((await _next(stream)).payload) == 1
-    assert stream.dropped == 1
+        transport.inject(*_events(3)[1:])
+        await _settle()
+        release.set()
+        await events.wait_for(2)
+    assert events.payloads == [0, 2]
+    assert device.dropped_messages == 1
 
 
 # --------------------------------------------------------------------------

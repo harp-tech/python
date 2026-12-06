@@ -7,7 +7,7 @@
 ::: harp.device.client.Subscription
 ::: harp.device.client.EventHandler
 ::: harp.device.client.AsyncDevice
-::: harp.device.client.MessageStream
+::: harp.device.client.AsyncEventHandler
 ::: harp.device.client.HarpFramer
 ::: harp.device.client.ITransport
 ::: harp.device.client.IAsyncTransport
