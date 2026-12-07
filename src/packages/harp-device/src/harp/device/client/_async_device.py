@@ -37,9 +37,6 @@ specific register."""
 _CLOSE_TIMEOUT = 2.0
 """Seconds :meth:`AsyncDevice.close` waits for handlers to finish the queued messages."""
 
-_IDLE_DELAY = 0.001
-"""Seconds the reader waits before reading again after a transport returned no bytes."""
-
 
 class AsyncDevice(Generic[M]):
     """Harp device protocol logic over an :class:`~harp.device.client.IAsyncTransport`,
@@ -76,6 +73,9 @@ class AsyncDevice(Generic[M]):
     are dropped once the queued frames exceed that many bytes (the newest message is
     always kept), each drop is counted in :attr:`dropped_messages`, and a warning is
     logged on the first drop.
+
+    The device is not thread-safe: call its methods from the thread running the event
+    loop it was opened on. A closed device may be reopened on another event loop.
     """
 
     REPLY_TIMEOUT: ClassVar[float] = 5.0  # seconds
@@ -158,6 +158,9 @@ class AsyncDevice(Generic[M]):
         await self._transport.open()
         self._fault = None
         self._framer = HarpFramer()
+        # Bound to the running loop, so a device can be reopened from another one.
+        self._write_lock = asyncio.Lock()
+        self._events_ready = asyncio.Event()
         self._is_open = True
         self._closing = False
         self._events.clear()
@@ -384,7 +387,8 @@ class AsyncDevice(Generic[M]):
                 self._fail(exc)
                 return
             if not chunk:
-                await asyncio.sleep(_IDLE_DELAY)
+                # Allowed only while the transport closes; yield rather than spin.
+                await asyncio.sleep(0)
                 continue
             self._framer.feed(chunk)
             for msg in self._framer.frames():
@@ -408,6 +412,27 @@ class AsyncDevice(Generic[M]):
                     fut.set_result(msg)
         self._enqueue(msg)
 
+    async def _write_frame(self, frame: bytes) -> None:
+        """Write ``frame``, holding the write lock until the transport is done with it.
+
+        A transport may finish writing after the request awaiting it is cancelled, as
+        :class:`~harp.serial.AsyncSerialTransport` does from a worker thread. The lock
+        is therefore released when the write itself completes rather than when this
+        coroutine exits, so a cancelled request returns at once without letting the
+        next frame interleave with this one.
+        """
+        lock = self._write_lock
+        await lock.acquire()
+        write = asyncio.ensure_future(self._transport.write(frame))
+
+        def release(done: asyncio.Future[None]) -> None:
+            lock.release()
+            if not done.cancelled():
+                done.exception()  # retrieved, so a failure is not reported as unhandled
+
+        write.add_done_callback(release)
+        await asyncio.shield(write)
+
     async def _request(self, address: int, message_type: MessageType, frame: bytes) -> HarpMessage:
         if self._fault is not None:
             raise self._fault
@@ -418,8 +443,7 @@ class AsyncDevice(Generic[M]):
         fut: asyncio.Future[HarpMessage] = asyncio.get_running_loop().create_future()
         self._pending.setdefault(key, []).append(fut)
         try:
-            async with self._write_lock:
-                await self._transport.write(frame)
+            await self._write_frame(frame)
             try:
                 async with asyncio.timeout(timeout):
                     reply = await fut

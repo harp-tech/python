@@ -38,10 +38,12 @@ class IAsyncTransport(Protocol):
     async def write(self, data: bytes) -> None: ...
 
     async def read(self) -> bytes:
-        """Wait for and return the next available bytes.
+        """Wait until bytes are available, and return them.
 
-        May return ``b''`` when idle. Must return or raise promptly once :meth:`close`
-        is called.
+        Unlike :meth:`ITransport.read`, this must not return ``b''`` when idle but wait
+        instead, since a read that never suspends starves the event loop. ``b''`` is
+        allowed only once :meth:`close` is called, which must make a pending read
+        return or raise promptly.
         """
         ...
 
