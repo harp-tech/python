@@ -9,7 +9,7 @@ import pytest
 
 from harp.device import core
 from harp.device.client import Device, DeviceError, TransportError
-from harp.protocol import MessageType
+from harp.protocol import HarpParseError, MessageType
 from tests.fixtures import make_frame_from_raw
 
 _U16 = 0x02
@@ -176,6 +176,47 @@ def test_error_reply_returned_when_not_raising():
         reply = device.read(core.WhoAmI)
     assert reply.has_error
     assert int(reply.payload) == 7
+
+
+@pytest.mark.parametrize(
+    ("payload_type", "payload"),
+    [(_U16, b""), (0x01, b"\x07")],  # no payload at all, and a U8 payload for a U16 register
+    ids=["empty", "mismatched"],
+)
+def test_undecodable_error_reply_returned_when_not_raising(payload_type: int, payload: bytes):
+    # A device may reject a request with a payload the register cannot read. The reply
+    # still answers the request, so it is returned undecoded rather than raising.
+    frame = make_frame_from_raw(MessageType.Read | 0x08, 0, 255, payload_type, payload)
+    transport = _ScriptedTransport()
+    transport.on_write = lambda _: (frame,)
+    with _ShortTimeoutDevice(transport, raise_on_error=False) as device:
+        reply = device.read(core.WhoAmI)
+    assert reply.has_error
+    assert not reply.has_payload
+    assert reply.bytes == frame
+
+
+def test_empty_error_reply_to_write_returned_when_not_raising():
+    # The case reported in #64: a write rejected with an error frame carrying no payload.
+    frame = make_frame_from_raw(MessageType.Write | 0x08, core.DeviceName.address, 255, 0x01, b"")
+    transport = _ScriptedTransport()
+    transport.on_write = lambda _: (frame,)
+    with _ShortTimeoutDevice(transport, raise_on_error=False) as device:
+        reply = device.write(core.DeviceName, "Behavior")
+    assert reply.has_error
+    assert not reply.has_payload
+    assert reply.payload_bytes == b""
+
+
+def test_undecodable_success_reply_still_raises():
+    # Only error replies fall back to undecoded: a success reply that does not fit the
+    # register is a protocol fault and keeps raising.
+    frame = make_frame_from_raw(MessageType.Read, 0, 255, _U16, b"")
+    transport = _ScriptedTransport()
+    transport.on_write = lambda _: (frame,)
+    with _ShortTimeoutDevice(transport, raise_on_error=False) as device:
+        with pytest.raises(HarpParseError):
+            device.read(core.WhoAmI)
 
 
 def test_read_multi_element_register_returns_payload():
