@@ -352,6 +352,54 @@ async def test_cancelled_request_leaves_late_reply_unclaimed():
     assert replies.payloads == [7, 9]
 
 
+async def test_cancelled_request_keeps_write_lock_until_frame_is_written():
+    # A transport may keep writing after the request awaiting it is cancelled (the
+    # serial transport writes from a worker thread), so the next frame must wait.
+    events: list[str] = []
+    release = asyncio.Event()
+
+    class _SlowTransport(_ScriptedTransport):
+        async def write(self, data: bytes) -> None:
+            events.append(f"start {len(self.writes)}")
+            if not self.writes:
+                await release.wait()
+            events.append(f"end {len(self.writes)}")
+            await super().write(data)
+
+    transport = _SlowTransport()
+    async with _ShortTimeoutDevice(transport) as device:
+        first = asyncio.create_task(device.read(core.WhoAmI))
+        await _settle()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        transport.on_write = _reply_who_am_i(9)
+        second = asyncio.create_task(device.read(core.WhoAmI))
+        await _settle()
+        assert events == ["start 0"]  # the second frame waits for the first
+        release.set()
+        assert int((await second).payload) == 9
+    assert events == ["start 0", "end 0", "start 1", "end 1"]
+
+
+def test_device_can_reopen_on_another_event_loop():
+    transport = _ScriptedTransport()
+    device = _ShortTimeoutDevice(transport)
+
+    async def session() -> int:
+        transport._inbox = asyncio.Queue()
+        transport.on_write = _reply_who_am_i(9)
+        async with device:
+            events = _Collector()
+            device.subscribe(core.WhoAmI, events)
+            transport.inject(_who_am_i(1, MessageType.Event))
+            await events.wait_for(1)
+            return int((await device.read(core.WhoAmI)).payload)
+
+    assert asyncio.run(session()) == 9
+    assert asyncio.run(session()) == 9
+
+
 # --------------------------------------------------------------------------
 # Transport failure
 # --------------------------------------------------------------------------
