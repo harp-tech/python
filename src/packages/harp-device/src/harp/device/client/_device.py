@@ -7,7 +7,7 @@ import logging
 import queue
 import threading
 
-from harp.protocol import HarpMessage, MessageType
+from harp.protocol import HarpMessage, HarpParseError, MessageType
 from harp.protocol._register import RegisterBase
 
 from harp.device.schema import DeviceModuleLike
@@ -39,6 +39,21 @@ def _normalize_message_types(message_types: MessageTypeFilter) -> frozenset[Mess
     if isinstance(message_types, MessageType):
         return frozenset({message_types})
     return frozenset(message_types)
+
+
+def _decode_reply(reply: HarpMessage, register: type[RegisterBase[P]]) -> HarpMessage[P]:
+    """Decode a reply by its register, keeping an error reply that the register cannot read.
+
+    A device may reject a request with a payload that does not fit the register, often
+    none at all. Such a reply is still the answer to the request, so it is returned
+    undecoded, and ``has_payload`` tells the caller whether ``payload`` is available.
+    """
+    if not reply.has_error:
+        return reply.decode(register)
+    try:
+        return reply.decode(register)
+    except HarpParseError:
+        return reply
 
 
 class DeviceError(Exception):
@@ -107,7 +122,10 @@ class Device(Generic[M]):
     as arguments either way, and only a subscribed register is parsed on arrival.
 
     A request fails in one of three ways. An error reply raises :class:`DeviceError`
-    carrying the reply, unless ``raise_on_error=False``. A transport failure raises
+    carrying the reply, unless ``raise_on_error=False``, in which case the reply is
+    returned. It is decoded when its payload fits the register, and returned undecoded
+    otherwise, as when a device rejects a request with an empty payload, so test
+    ``has_payload`` before reading ``payload``. A transport failure raises
     :class:`~harp.device.client.TransportError`, and every later request reports the
     same failure rather than waiting for a reply that cannot arrive. A device that
     never answers raises :class:`TimeoutError` after ``REPLY_TIMEOUT``, which is also
@@ -236,7 +254,7 @@ class Device(Generic[M]):
         # https://github.com/astral-sh/ty/issues/623
         frame = register.format(message_type=MessageType.Read, timestamp=timestamp, port=port)
         msg = self._request(register.address, MessageType.Read, frame)
-        return msg.decode(register)
+        return _decode_reply(msg, register)
 
     def write(
         self,
@@ -250,7 +268,7 @@ class Device(Generic[M]):
             value, message_type=MessageType.Write, timestamp=timestamp, port=port
         )
         msg = self._request(register.address, MessageType.Write, frame)
-        return msg.decode(register)
+        return _decode_reply(msg, register)
 
     # ------------------------------------------------------------------
     # Events
