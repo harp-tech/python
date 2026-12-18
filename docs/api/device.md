@@ -13,5 +13,6 @@
 ::: harp.device.schema.parse_device_schema
 ::: harp.device.schema.ConverterContext
 ::: harp.device.schema.DeviceModule
-::: harp.device.schema.DeviceModuleLike
+::: harp.device.schema.SchemaDeviceModule
+::: harp.device.schema.RuntimeDeviceModule
 ::: harp.device.core

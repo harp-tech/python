@@ -10,14 +10,14 @@ import threading
 from harp.protocol import HarpMessage, MessageType
 from harp.protocol._register import RegisterBase
 
-from harp.device.schema import DeviceModuleLike
+from harp.device.schema import DeviceModule
 from ._framer import HarpFramer
 from ._transport import ITransport, TransportError
 from harp.device.core import (
     WhoAmI,
 )
 
-M = TypeVar("M", bound="DeviceModuleLike | None")
+M = TypeVar("M", bound="DeviceModule | None")
 P = TypeVar("P")
 
 _logger = logging.getLogger(__name__)
