@@ -8,8 +8,8 @@ from harp.device.core import REGISTER_MAP as CORE_REGISTER_MAP
 from harp.device.core import WhoAmI
 from harp.device.schema import (
     DeviceModule,
-    DeviceModuleLike,
-    DescribedDeviceModuleLike,
+    RuntimeDeviceModule,
+    SchemaDeviceModule,
     create_device_module,
     parse_device_schema,
 )
@@ -35,7 +35,7 @@ def test_returns_module_named_after_schema(test_module):
 def test_returns_device_module(test_module):
     # The subclass is what declares REGISTER_MAP, WHO_AM_I and the register names,
     # so a linter can resolve them on a module built at runtime.
-    assert isinstance(test_module, DeviceModule)
+    assert isinstance(test_module, RuntimeDeviceModule)
 
 
 def test_device_name_from_schema(test_module):
@@ -134,31 +134,31 @@ def test_module_names_schema_declarations(test_module):
 
 
 def test_emitted_module_matches_device_protocol(test_module):
-    assert isinstance(test_module, DeviceModuleLike)
+    assert isinstance(test_module, DeviceModule)
 
 
 def test_generated_package_matches_device_protocol():
     # expected_device is a sample of generator output, so this pins that what the
     # generator emits is accepted wherever a device module is required.
-    assert isinstance(expected_device, DeviceModuleLike)
+    assert isinstance(expected_device, DeviceModule)
 
 
 def test_module_without_metadata_is_device_module():
-    # A device module written by hand need not carry a schema, so DEVICE_METADATA is optional.
+    # A module written by hand carries no schema, so only DeviceModule matches it.
     mod = types.ModuleType("NoMetadata")
     vars(mod).update(DEVICE_NAME="NoMetadata", WHO_AM_I=0, REGISTER_MAP={})
-    assert isinstance(mod, DeviceModuleLike)
-    assert not isinstance(mod, DescribedDeviceModuleLike)
+    assert isinstance(mod, DeviceModule)
+    assert not isinstance(mod, SchemaDeviceModule)
 
 
 def test_emitted_module_carries_metadata(test_module):
-    assert isinstance(test_module, DescribedDeviceModuleLike)
+    assert isinstance(test_module, SchemaDeviceModule)
 
 
 def test_generated_package_carries_metadata():
     # expected_device is a sample of generator output, so this pins that what the
     # generator emits is accepted wherever the schema is required.
-    assert isinstance(expected_device, DescribedDeviceModuleLike)
+    assert isinstance(expected_device, SchemaDeviceModule)
 
 
 def test_core_registers_are_not_device_module():
@@ -166,7 +166,7 @@ def test_core_registers_are_not_device_module():
     # where a device module is required, such as to a DatasetReader.
     assert hasattr(harp.device.core, "REGISTER_MAP")
     assert not hasattr(harp.device.core, "WHO_AM_I")
-    assert not isinstance(harp.device.core, DeviceModuleLike)
+    assert not isinstance(harp.device.core, DeviceModule)
 
 
 def test_unknown_name_raises_attribute_error(test_module):

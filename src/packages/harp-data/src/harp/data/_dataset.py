@@ -8,7 +8,7 @@ from typing import Any, Generic, TypeVar, overload
 import pandas as pd
 from harp.device.schema import (
     DeviceModule,
-    DeviceModuleLike,
+    RuntimeDeviceModule,
     create_device_module,
     parse_device_schema,
 )
@@ -16,7 +16,7 @@ from harp.protocol import RegisterBase
 
 from ._reader import parse_to_dataframe
 
-M = TypeVar("M", bound=DeviceModuleLike)
+M = TypeVar("M", bound=DeviceModule)
 
 RegisterKey = type[RegisterBase[Any]] | int | str
 
@@ -252,12 +252,12 @@ def open_dataset(
     require_converters: bool = ...,
     epoch: datetime | None = ...,
     validate: bool = ...,
-) -> DatasetReader[DeviceModule]: ...
+) -> DatasetReader[RuntimeDeviceModule]: ...
 
 
 def open_dataset(
     root: str | PathLike[str],
-    device_module: DeviceModuleLike | None = None,
+    device_module: DeviceModule | None = None,
     *,
     schema: str | PathLike[str] | None = None,
     name: str | None = None,

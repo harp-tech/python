@@ -5,12 +5,12 @@ from typing import TypeVar, overload
 import serial
 
 from harp.device.client import Device, TransportError
-from harp.device.schema import DeviceModuleLike
+from harp.device.schema import DeviceModule
 
 DEFAULT_BAUDRATE: int = 1_000_000
 
 D = TypeVar("D", bound=Device)
-M = TypeVar("M", bound=DeviceModuleLike)
+M = TypeVar("M", bound=DeviceModule)
 
 
 class SerialTransport:
@@ -84,7 +84,7 @@ def open_device(
 
 
 def open_device(
-    device_or_module: DeviceModuleLike | type[D] | None = None,
+    device_or_module: DeviceModule | type[D] | None = None,
     *,
     port: str,
     baudrate: int = DEFAULT_BAUDRATE,

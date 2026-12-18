@@ -20,7 +20,7 @@ An error reply raises `DeviceError`, which keeps the reply as `reply` so the fra
 
 ## Extend for a specific device
 
-A device is described by a module. Downstream, often generated, packages record the device identity as `WHO_AM_I`, declare the register classes at module level, and expand the core `REGISTER_MAP` beside them:
+A device is described by a module. Downstream, often generated, packages record the device identity class as `WHO_AM_I`, declare the register classes at module level, and expand the core `REGISTER_MAP` beside them:
 
 ```python
 from harp.device.core import REGISTER_MAP as _CORE_REGISTER_MAP
@@ -49,7 +49,7 @@ A new transport is just an object implementing the `ITransport` protocol, with `
 
 ## Generate registers from a `device.yml`
 
-Without a pre-generated device package, `create_device_module` builds the same structure at runtime from Harp `device.yml` text. It emits register, enum, and payload classes at module level, a `REGISTER_MAP` beside them, and the identity declared by the schema as `WHO_AM_I`. Identifiers match a generated package name for name: register, enum, and payload class names come from the yml verbatim, payload fields are `snake_case`, and enum members are `SCREAMING_SNAKE_CASE`. A `maskType` the schema does not declare resolves against the core masks, and a register marked `private` is emitted with an underscore-prefixed name.
+Without a pre-generated device package, `create_device_module` builds the same structure at runtime from Harp `device.yml` text. It emits register, enum, and payload classes at module level, a `REGISTER_MAP` beside them, the identity class declared by the schema as `WHO_AM_I`, and the schema text as `DEVICE_METADATA`. Identifiers match a generated package name for name: register, enum, and payload class names come from the yml verbatim, payload fields are `snake_case`, and enum members are `SCREAMING_SNAKE_CASE`. A `maskType` the schema does not declare resolves against the core masks, and a register marked `private` is emitted with an underscore-prefixed name.
 
 ```python
 from pathlib import Path
@@ -69,6 +69,6 @@ For a custom `interfaceType`, pass its converter via `converters=`, keyed by `{I
 schema.create_device_module(yml_text, converters={"DataConverter": DataConverter()})
 ```
 
-`parse_device_schema(yml_text)` is also public, returning the parsed schema model without a module: registers, masks, and optional device identity.
+`parse_device_schema(yml_text)` is also public, returning the parsed schema model without a module: registers, masks, and optional device identity class.
 
 `harp-device` is released as open source under the [MIT license](https://github.com/harp-tech/python/blob/main/LICENSE). Bug reports and contributions are welcome at [the GitHub repository](https://github.com/harp-tech/python).

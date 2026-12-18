@@ -1,10 +1,9 @@
 """Emit a Python module of register classes from a device schema.
 
-A generated device package is already a module: register classes at module level
-and a ``REGISTER_MAP`` beside them (see the ``harp-device`` README).
-:func:`create_device_module` builds that same shape at runtime from a ``device.yml``, so a
-schema-driven device and a generated one are accessed the same way, by name from the
-module or by address through ``REGISTER_MAP``.
+A generated device package is already a module, with register classes at module level
+and a ``REGISTER_MAP`` beside them. :func:`create_device_module` builds the same
+structure at runtime from a ``device.yml``, so either is accessed the same way, by name
+from the module or by address through ``REGISTER_MAP``.
 """
 
 import codecs
@@ -21,63 +20,63 @@ _DEFAULT_NAME = "Device"
 
 
 @runtime_checkable
-class DeviceModuleLike(Protocol):
-    """Any module describing a device, however it was produced.
+class DeviceModule(Protocol):
+    """Any module that describes a device, however it was produced.
 
-    A generated device package is a plain module, so it cannot be named by a class;
-    what identifies it is describing a device. Matching structurally accepts both it
-    and :class:`DeviceModule`, and rejects the core register set, which carries
-    registers but is not a device.
-
-    ``DEVICE_NAME`` is required rather than optional, so a generated package always
-    states the name used for its recordings. A schema declaring none still
-    builds, since :class:`DeviceModule` declares the member and leaves it empty.
-    ``DEVICE_METADATA`` is optional, so a device module written by hand need not carry
-    a schema; require it with :class:`DescribedDeviceModuleLike`.
+    A generated device package and :class:`RuntimeDeviceModule` both match. The core
+    register set does not, since it carries registers but describes no device.
+    :class:`SchemaDeviceModule` also requires the schema.
     """
 
     DEVICE_NAME: str
+    """The device name, which prefixes the files of its recordings."""
+
     WHO_AM_I: int
+    """The device identity class, or zero for an unregistered device."""
+
     REGISTER_MAP: dict[int, type[RegisterBase[Any]]]
+    """The register class at each address, for both the core and application registers."""
 
 
 @runtime_checkable
-class DescribedDeviceModuleLike(DeviceModuleLike, Protocol):
-    """A device module that also carries the schema it describes.
+class SchemaDeviceModule(DeviceModule, Protocol):
+    """A device module that also carries its own device schema.
 
-    Generated packages and :class:`DeviceModule` both match, so accept this where the
-    schema is needed, or narrow a :class:`DeviceModuleLike` to it with ``isinstance``::
+    A generated device package and :class:`RuntimeDeviceModule` both match. Declare it
+    wherever the schema is needed::
 
-        if isinstance(module, DescribedDeviceModuleLike):
-            Path("device.yml").write_text(module.DEVICE_METADATA)
+        def save_schema(module: SchemaDeviceModule, path: Path) -> None:
+            path.write_text(module.DEVICE_METADATA, newline="\\n")
     """
 
     DEVICE_METADATA: str
-    """The contents of the metadata file describing the device registers."""
+    """The contents of the metadata file that describes the device registers."""
 
 
-class DeviceModule(types.ModuleType):
+class RuntimeDeviceModule(types.ModuleType):
     """The type of the module returned by :func:`create_device_module`.
 
     The declarations of the schema are accessed by name and typed ``Any``, since they
-    exist only at runtime. ``DEVICE_NAME``, ``REGISTER_MAP``, ``WHO_AM_I`` and
-    ``__all__`` are declared here and carry their own types.
+    exist only at runtime. ``DEVICE_NAME``, ``DEVICE_METADATA``, ``REGISTER_MAP``,
+    ``WHO_AM_I``, and ``__all__`` are declared here and carry their own types.
     """
 
     DEVICE_NAME: str
     """The device name declared by the schema. Empty when absent."""
 
     WHO_AM_I: int
-    """The device identity declared by the schema. ``0`` when absent."""
+    """The device identity class declared by the schema. Zero when absent."""
 
     DEVICE_METADATA: str
-    """The contents of the metadata file describing the device registers."""
+    """The contents of the metadata file that describes the device registers."""
 
     REGISTER_MAP: dict[int, type[RegisterBase[Any]]]
-    """Address -> register class, the core Harp registers merged with those of the schema."""
+    """The register class at each address, with the core Harp registers merged with
+    those of the schema."""
 
     __all__: list[str]
-    """The declarations of the schema, beside ``REGISTER_MAP`` and ``WHO_AM_I``."""
+    """The declarations of the schema, beside ``DEVICE_NAME``, ``DEVICE_METADATA``,
+    ``REGISTER_MAP``, and ``WHO_AM_I``."""
 
 
 def create_device_module(
@@ -86,44 +85,35 @@ def create_device_module(
     name: Optional[str] = None,
     converters: Optional[Mapping[str, ConverterValue]] = None,
     require_converters: bool = True,
-) -> DeviceModule:
+) -> RuntimeDeviceModule:
     """Emit a module of register classes from ``device.yml`` text.
 
-    The module names what the schema declares, its registers beside the enums and
-    payload classes they are built from, so ``behavior.AnalogData``,
-    ``behavior.AnalogDataPayload`` and ``behavior.EncoderModeMask`` all resolve while a
-    core register such as ``WhoAmI`` is imported from :mod:`harp.device.core`, keeping
-    one definition of each. This is the same set a generated device package holds. A
-    name describing two declarations is rejected rather than shadowed. Beside them
-    it holds:
+    The module declares the registers of the schema beside the enums and payload
+    classes they are built from, so ``behavior.AnalogData``,
+    ``behavior.AnalogDataPayload``, and ``behavior.EncoderModeMask`` all resolve. The
+    core registers are accessed through ``REGISTER_MAP`` and imported by name from
+    :mod:`harp.device.core`. Each declaration resolves as ``Any``. Beside them it
+    carries:
 
-    * ``REGISTER_MAP``, the device address space, so the core registers are
-      present here even though the module does not name them;
-    * ``WHO_AM_I``, the identity declared by the schema (``0`` for an unregistered device);
-    * ``DEVICE_METADATA``, the schema text itself with line endings normalized to ``\\n``,
-      as a generated package carries it;
-    * ``DEVICE_NAME``, the ``device`` name of the schema, or ``name`` when given, and
-      empty for a header-less register fragment. Recordings are written under this
-      name, so :class:`~harp.data.DatasetReader` matches files by it;
-    * ``__name__``, the same name, falling back to ``"Device"`` so the module is never
-      anonymous. This names the module rather than the device, and is not part of what
-      a device module promises;
+    * ``REGISTER_MAP``, the device address space, core registers included, where a
+      device register replaces the core one on an address clash;
+    * ``WHO_AM_I``, the identity class declared by the schema, or zero for an
+      unregistered device;
+    * ``DEVICE_METADATA``, the schema text with line endings normalized to line feeds;
+    * ``DEVICE_NAME``, the ``device`` name of the schema, or ``name`` when specified,
+      and empty for a header-less register fragment;
+    * ``__name__``, the same name, or a default name when it is empty;
     * ``__doc__``, the optional ``description`` of the schema.
 
-    Because the names come from the schema at runtime they don't autocomplete, and
-    each resolves as ``Any`` rather than its own type. A generated device package is
-    a real module on disk and gives both. On an address clash the device register
-    replaces the core one in ``REGISTER_MAP``.
-
-    ``text`` is the schema itself rather than a path to it, matching
-    :func:`parse_device_schema`, so read the file first. The module is **not**
-    registered in :data:`sys.modules`, so it cannot be imported and two
-    schemas may share a name without clashing. Bind it yourself::
+    ``text`` is the schema itself rather than a path to it, so read the file first. A
+    name that describes two declarations raises. The module is **not** registered in
+    :data:`sys.modules`, so bind the result::
 
         behavior = create_device_module(Path("device.yml").read_bytes())
         behavior.AnalogData
     """
-    device = parse_device_schema(text)
+    schema_text = _metadata_text(text)
+    device = parse_device_schema(schema_text)
     emitter = _Emitter(device, converters, require_converters)
     registers = emitter.emit()
     device_name = name or device.device or ""
@@ -136,11 +126,11 @@ def create_device_module(
     for declaration in contents.values():
         declaration.__module__ = module_name
 
-    module = DeviceModule(module_name, device.description)
+    module = RuntimeDeviceModule(module_name, device.description)
     vars(module).update(
         contents,
         DEVICE_NAME=device_name,
-        DEVICE_METADATA=_metadata_text(text),
+        DEVICE_METADATA=schema_text,
         REGISTER_MAP=register_map,
         WHO_AM_I=int(device.whoAmI or 0),
         __all__=[*sorted(contents), "DEVICE_NAME", "DEVICE_METADATA", "REGISTER_MAP", "WHO_AM_I"],
@@ -149,12 +139,9 @@ def create_device_module(
 
 
 def _metadata_text(text: str | bytes) -> str:
-    """The schema as a string, as a generated package declares it.
+    """The schema as a string, with line endings normalized to line feeds.
 
-    Python reads every line ending in a source file as ``\\n``, so a generated
-    package always holds ``\\n``; normalizing here makes both paths agree for the same
-    file. Bytes are decoded as the YAML parser does for the encodings it detects by a
-    byte order mark, defaulting to UTF-8.
+    A byte string is decoded by its byte order mark where it carries one, and as UTF-8 otherwise.
     """
     if isinstance(text, bytes):
         bom_utf16 = text.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
